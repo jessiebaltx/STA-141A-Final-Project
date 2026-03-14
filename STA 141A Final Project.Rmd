@@ -1,0 +1,509 @@
+---
+title: "STA 141A Final Report - Wildfires"
+author: "Jessie Baltaxe"
+date: "March 14th, 2026"
+output: html_document
+---
+
+### Abstract
+
+Wildfires are often thought of as unpredictable weather events, able to start and spread quickly with changing land and weather patterns. As massive, headline-making, land-destroying wildfires become more common, data scientists are interested in studying past fire activity to better predict when a significantly large wildfire might happen next. With a strong predictive model, data scientists can help predict fire activity so that those areas can be fortified and cleared so that if a fire starts, firefighters are prepared and there is less fuel for the fire. The following report tests four different models for predicting whether or not there will be a notable fire (greater than 100 acres burned) using geographic data, past records of wildfires from 1992 up to 2015, and nine new variables designed to measure fire activity and size in one location across short and long periods. The logistic regression, random forest, and XGBoost models were selected and developed based on findings in explanatory data analysis, and it was found that the XGBoost model is the most effective at predicting if a significantly large wildfire will happen at a particular coordinate during the following month. This is an important development for fire research, highlighting the importance of a iterative and accurate model for future predictions; if updated with more recent fire activity, this model could be continued to be refined and eventually used in real-world fire prevention.
+
+### Introduction
+
+Everyone in the United States knows what a wildfire looks like; they've seen video of fire sweeping through neighborhoods, leaving nothing but ashes behind. These headline-making, multi-thousand acre fires, exacerbated by winds and drought may be rarities, but it does not mean wildfires are uncommon. Small wildfires happen across the country on a daily basis, and although much of this activity may not be newsworthy, even small wildfires can destroy structures, disrupt wildlife, impact vegetation, degrade air quality, and be expensive for firefighters to contain. Forest fires typically can not be altogether prevented, but preparation can be important in reducing the impact of wildfires; knowing that an area is high-risk during a certain period allows firefighters to cut back brush that could act as fuel, station more firefighters in a certain area, and organize planned power shutoffs. **Developing a accurate model for predicting the time and location of notable wildfires is important because resources are finite, meaning that expending resources in the wrong place could put another region at a heightened risk.** Exploring historical fire data can give us insight into past trends indicating significant fires, which, even as conditions change over time, may still be important in predicting future fires and preserving countless acres.
+
+##### Note:
+
+**Throughout this report, I have edited provided code, complied code from online sources, and developed original code, showing the following skills: time-space tracking, handling missing values, manipulating provided data to create a grid of all possible options, creating an indicator target variable, manipulating time variables for readability, developing original variables from given data to track activity short and long-term, creating heat maps highlighting geographical and temporal trends, shown the impact of grouping data by categorical factors, fit logistic regression, Random Forest, and XGBoost models, used interaction terms within my model, quantitatively and qualitatively evaluated the accuracy of the models, and throughout have provided insight on my decision-making and experimentation process.**
+
+```{r Setup, include=FALSE}
+knitr::opts_chunk$set(echo = TRUE)
+```
+
+```{r Packages, message=FALSE, warning=FALSE, include=FALSE}
+wildfires <-read.csv("C:/Users/peach/OneDrive/Desktop/STA 141A/STA 141A Data/wildfires_sample_100k.csv")
+
+library(tidyverse)
+library(knitr)
+library(dplyr)
+library(tibble)
+library(ggplot2)
+library(slider)
+library(viridis)
+library(patchwork)
+library(randomForest)
+library(pROC)
+library(xgboost)
+```
+
+### Section 1: Data Processing
+
+```{r Notable Fires, echo=FALSE, message=FALSE, warning=FALSE}
+note_wildfires_threshold <- 100
+
+note_wildfires <- wildfires %>% filter(FIRE_SIZE >= note_wildfires_threshold)
+
+non_note_wildfires <- wildfires %>% filter(FIRE_SIZE < note_wildfires_threshold)
+
+dimensions <- data.frame(ncol(note_wildfires), nrow(note_wildfires))
+
+tibble("Number of Notable Fires" = c(nrow(note_wildfires)), "Number of Non-Notable Fires" = c(nrow(non_note_wildfires))) %>% knitr::kable(caption = "Table 1: Count of Notable v.s. Non-Notable Fires")
+```
+The majority of wildfires are small fires (less than one acre) that are quickly contained. These are not particularly noteworthy, as they are so common. However, larger fires are not common, are more likely to be due to underlying environmental factors, and typically displace more people. Due to the frequency of small wildfires, it would be fairly simple (and not that useful) to predict when a small wildfire would occur. These records will be filtered out to instead focus on predicting larger fires, which is both more challenging and important because they are less common but more dangerous. Typically, fires are considered significant if they are over 100 acres for timber fires and over 300 acres for brush fires. **In my model, the filtering threshold will be greater than or equal to 100 acres, regardless of the type of fire. 100 acres is 4,356,000 square feet. For reference, as of 2020, the median lot size for a house was 13,896 square feet[^1]. That means that a 100 acre fire has the potential to destroy nearly 313 houses, which is a considerable human and economic impact, one well-worth studying. After filtering[^2], we have identified 2907 noteworthy fires out of 100,000 entries over 1992 and 2015. This means that 2.907% of recorded fires selected in the abridged data set are classified as noteworthy.**
+
+```{r Grid-By-Month, message=FALSE, include = FALSE}
+wildfires_dated <- note_wildfires %>% mutate(FIRE_DATE = as.Date(note_wildfires$DISCOVERY_DOY - 1, origin=paste(note_wildfires$FIRE_YEAR, 1, 1, sep = "-")))
+
+wildfires_reduced <- wildfires_dated %>% select(FIRE_DATE, FIRE_SIZE, LATITUDE, LONGITUDE, STATE, STAT_CAUSE_DESCR)
+
+spatial_wildfires <- wildfires_reduced %>% mutate(lat = floor(LATITUDE), long = floor(LONGITUDE), year = year(wildfires_reduced$FIRE_DATE), month = month(wildfires_reduced$FIRE_DATE), ym = year(wildfires_reduced$FIRE_DATE) * 100 + month(wildfires_reduced$FIRE_DATE))
+
+grid_spatial_wildfires <- spatial_wildfires %>% group_by(lat, long, ym) %>% summarize(fire_count = n())
+```
+
+Redundant fire identification codes are dropped from the data set. Latitude, longitude, year-month, and state will serve as the primary identifiers for each unique fire event. While the original data set records dates according to the Julian system, I have elected to transform them to Gregorian calendar dates for accessibility[^3]. **Rounding latitude and longitude measures allows us to generalize the location of notable fires, grouping fires in the same region, which an exact-to-the-decimal measurement would prevent us from doing unless locations were exactly the same. The majority of locations in the one-by-one grid have only one notable fire during the observed month, but we have recorded as many as five notable fires.** This fire activity occurred in Oklahoma in March of 1994, a month in which humidity, winds, and dry brush contributed to a flurry of wildfires across Oklahoma[^4].
+
+```{r Binary Outcome Variable, include = FALSE}
+grid_spatial_wildfires <- grid_spatial_wildfires %>% mutate(fire_this_month = ifelse(fire_count >= 1, 1, 0))
+```
+
+Throughout this report, I will refer to the indicator variable[^5] `fire_this_month`, which takes 1 when the fire tally at a particular location during a specific month and year is at least one, and 0 otherwise. **`fire_this_month` supports our ability to trace back before fires happen and measure how accurately we can predict if there will be a fire during the month before the month begins.**
+
+```{r Full Grid, include = FALSE}
+full_grid <- grid_spatial_wildfires %>% distinct(lat, long)
+
+start <- min(wildfires_dated$FIRE_DATE) %>% ymd()
+end <- max(wildfires_dated$FIRE_DATE) %>% ymd()
+
+all_months <- tibble(date = seq.Date(start, end, by = "month")) %>% mutate(year = year(date), month = month(date), ym = year * 100 + month)
+
+full_panel <- crossing(full_grid, all_months)
+full_panel <- left_join(full_panel, grid_spatial_wildfires, by = c("lat" = "lat", "long" = "long", "ym" = "ym"))
+```
+
+Our notable wildfire data will serve as a guide in predictions; to test the accuracy of our model in Section 3, we will test its ability to predict past wildfires given only data from years prior. **A model can only be predictive with context, meaning that we must also record all the months across 1992 and 2015 where each location did not have a notable wildfire, enabling us to later determine whether or not significantly large wildfires in this location is normal.** `full_panel` contains every month in every year 1992-2015, whether or not there was a notable fire during that time[^6]. 
+
+```{r Handling Missing and NAs, include=FALSE}
+full_panel <- full_panel %>% replace_na(list(fire_count = 0, fire_this_month = 0)) %>% select(lat, long, year, month, ym, fire_count, fire_this_month)
+
+glimpse(full_panel)
+```
+
+**All NAs introduced through the left join are replaced with zeros, because if the location and month-date combination was created during the crossing step, it had to be created manually because there were no notable fires during the period.**
+
+```{r Prediction Target, echo = FALSE}
+full_panel <- full_panel %>% arrange(lat, long, ym) %>% group_by(lat, long) %>% mutate(y_next = lead(fire_this_month, n = 1L)) %>% ungroup() %>% filter(!is.na(y_next))
+
+freq <- table(full_panel$y_next) %>% as.data.frame()
+freq$Meaning = c("No Notable Fires", "Notable Fires") 
+freq %>% rename("Indicator Variable" = "Var1", "Frequency" = "Freq") %>% knitr::kable(format = "pipe", caption = "Table 2: Frequency of Indicator Variable `y_next`")
+```
+
+Our goal is to predict if there will be a notable fire next month, using only the wildfire history from previous years and months at that same location. To make this actionable, I developed the indicator variable `y_next` to note months where there will be at least one notable fire the following month at that location[^7]. **With the chosen classification model, we aim to determine if a notable fire will occur next month, in theory giving firefighters and National Forest Service officials at least a month to prepare to fight or attempt to prevent a wildfire. The predictive model is successful if, it can predict when `y_next` = 1 with appropriate accuracy. Once crossed, there are 197,169 observations of months across 24 years and one-by-one coordinate grids, where 194,497 of those months have no noteworthy fire activity during the following month, and 2,672 months which do.**
+
+```{r States, message=FALSE, include=FALSE}
+which_state <- function(x){table(x) %>% which.max() %>% names()}
+
+states_panel <- note_wildfires %>% group_by(floor(LATITUDE), floor(LONGITUDE)) %>% summarize(state = which_state(STATE))
+
+full_panel <- full_panel %>% left_join(states_panel, by = c("lat" = "floor(LATITUDE)", "long" = "floor(LONGITUDE)"))
+```
+
+State classification is a more accessible way to talk about location and location patterns as opposed to the latitude and longitude grid, which is precise but can mean very little without map information. Rounded latitude and longitude values may overlap between two states (ex. if a wildfire occurs near a border), so such edge cases are handled classified as the state with more observations[^8]. See Figure 1 below for an exploration of fire behavior by state. **Using both states and coordinates to describe location is valuable because states are simpler to discuss and group, latitude and longitude is more precise because weather patterns and terrain are not contained within man-made state borders.**
+
+```{r Months, message=FALSE, include=FALSE}
+full_panel <- full_panel %>% mutate(month_sin = sin((2*pi*month)/12), month_cos = cos((2*pi*month)/12))
+
+full_panel %>% select(month_sin, month_cos) %>% head()
+```
+
+```{r Average Burn Size, message=FALSE, include=FALSE}
+grid_fire_size <- note_wildfires %>% mutate(FIRE_DATE = as.Date(note_wildfires$DISCOVERY_DOY - 1, origin=paste(note_wildfires$FIRE_YEAR, 1, 1, sep = "-")))
+
+grid_fire_size <- grid_fire_size %>% mutate(lat = floor(LATITUDE), long = floor(LONGITUDE), ym = (year(grid_fire_size$FIRE_DATE) * 100 + month(grid_fire_size$FIRE_DATE))) %>% select(lat, long, ym, FIRE_SIZE)
+                                          
+grid_fire_size <- grid_fire_size %>% group_by(lat, long, ym) %>% summarize(ave_fire_size = mean(FIRE_SIZE))
+
+full_panel <- full_panel %>% left_join(grid_fire_size, by = c("lat", "long", "ym")) %>% mutate(ave_fire_size = coalesce(ave_fire_size, 0))
+```
+
+```{r Lagged Variables, include=FALSE}
+full_panel <- full_panel %>% arrange(lat, long, ym) %>% group_by(lat, long) %>% mutate(lagged_fire_count = lag(fire_count, n = 12))
+full_panel <- full_panel %>% replace_na(list(lagged_fire_count = 0))
+```
+
+```{r Rolling Counts, include=FALSE}
+full_panel <- full_panel %>% arrange(lat, long, ym) %>% group_by(lat, long) %>% mutate(roll_sum_quarter = slide_sum(fire_count, before = 2), roll_sum_year = slide_sum(fire_count, before = 11))
+```
+
+```{r Rolling Means, include=FALSE}
+full_panel <- full_panel %>% arrange(lat, long, ym) %>% group_by(lat, long) %>% mutate(roll_mean_quarter = slide_mean(ave_fire_size, before = 2), roll_mean_year = slide_mean(ave_fire_size, before = 11))
+```
+
+```{r Time Since Last Fire, include=FALSE}
+full_panel <- full_panel %>% arrange(lat, long, ym) %>% group_by(lat, long) %>% mutate(count_months = row_number()) %>% mutate(last_event = if_else(fire_this_month > 0, count_months, NA_real_)) %>% fill(last_event) %>% mutate(months_since_last_fire = as.numeric(count_months - last_event))
+```
+
+```{r Final Dataset, echo=FALSE}
+final_set <- tibble("Location" = c("Recorded as Latitude and Longitude, 1 Degree by 1 Degree"), "Years" = c("Recorded from 1992 to 2015"), "Temporal" = c("Months, Scaled by Sine and Cosine"), "Fire Information" = c("fire_count, fire_this_month"), "Prediction Target" = c("y_next, Indicating if a Fire will Happen Next Month"), "Predictors" = c("ave_fire_size, lagged_fire_count, roll_sum_quarter, roll_sum_year, roll_mean_quarter, roll_mean_year, months_since_last_fire"))
+knitr::kable(final_set, format = "pipe", caption = "Table 3: Summary of Final Wildfires Data Set")
+```
+
+```{r Intial Exploratory Findings, include=FALSE}
+full_panel %>% group_by(state) %>% summarize(count = n()) %>% arrange(desc(count))
+
+full_panel %>% ungroup() %>% select(fire_count, ave_fire_size, lagged_fire_count, roll_sum_quarter, roll_sum_year, roll_mean_quarter, roll_mean_year, months_since_last_fire) %>% summary()
+```
+
+The final, processed, data set for analysis includes 20 variables, designed to for geographical, temporal, and predictive purposes. The nine new variables are as follows:
+
+`month_sin` and `month_cos` - **Created to track the cylicial nature of months**, designed to map each month to a unique coordinate on the unit circle to more accurately show how close months are to each other[^9] (ex. December and January are numerically far but temporally close, January and June are as far as possible from each other.)
+
+`ave_fire_size` - **Designed to handle cases of multiple notable fires in one location during a given month**, calculates the average burned area of the fires during that month, median value is 0, accounting for the fact that notable fires only happen a small percentage of the time. The largest average fire size (344,833 acres) occurred in Alaska in June 2004, during an abnormally hot and humid summer during which Alaskans experienced a lot of lightning, which started the fire[^10].
+
+`lagged_fire_count` - **Useful for tracking past activity in-line with current events, allowing us, along with `y_next`, to see what fire activity looks like in the proximity of the current month**, as the fire tally of the months prior is likely a strong indicator of fire activity in the following months[^11].
+
+`roll_sum_quarter` and `roll_sum_year` - **Allows us to track short-term and long-term trends of fire frequency in a certain location, a potential indicator of future activity either in the following months, or in the same months in a following year.** The median of the rolling sum across three months is 0, telling us that typically there are 0 notable fires in a window of three months[^12][^13], but the maximum is 7, occurring twice in Oklahoma - from February to April in 1994, and from March to May in 1994 (see previous findings on Oklahoma in 1994). The median of the rolling sum across a year is 0, with a maximum of 11, happening in Kentucky from March 1999 to March 2000, a dangerous year of extreme drought, exacerbated by dry brush due to the lack of rain[^14].
+
+`roll_mean_quarter` and `roll_mean_year` - **Designed in conjunction with the rolling sum variables, allowing us to track short-term and long-term trends in fire size in a certain location, identified historical stretches that, on average, have seen the largest burned areas, a potential indicator of future activity either in the following months, or in the same months in a following year.** The median of the rolling mean across three months[^15][^16] is 0, with a maximum of 114,944.33 occurring the summer of 2004 in Alaska (see previous findings on Alaska in 2004). The maximum of the rolling mean across a year is also in Alaska from June 2004 to May 2005, including all 12-month windows containing the June 2004 wildfire.
+
+`months_since_last_fire` - **Records the time since the last notable fire in months, useful because long stretches without a wildfire can be a sign of increased fire activity**, often due to a dangerous build-up of dry brush. Similar to the way recent fires can be an indicator of future fires to come, going a long time without a notable fire can also be a sign. Unlike the other variables, this variable contains NA values. This is because we do not know when the last notable fire was at the start of the data set. Tracking months since the last notable fire can only begin once the first recorded notable fire in that location occurs, and unlike the other variables, NAs cannot be replaced by zeros because that would suggest there was a notable fire during that month, when in reality there was not. A typical value (median) for months between notable fires is 36 months (three years) between notable fires.
+
+### Section 2: Exploratory Data Analysis
+
+```{r Wildfires Across Space, echo=FALSE, message=FALSE, fig.height=5, fig.width=8, fig.align = 'center'}
+states <- map_data("state")
+
+ave_fire_size_by_coord <- full_panel %>% group_by(lat, long) %>% summarize(mean(ave_fire_size))
+
+ggplot() + geom_tile(data = ave_fire_size_by_coord, aes(x = long, y = lat, fill = log10(`mean(ave_fire_size)`))) + geom_polygon(data = states, aes(x = long, y = lat, group = group), color = "black", fill = "transparent") + labs(title = "Figure 1: Wildfires Across Space: Heat Map of Average Fire Size by State", subtitle = "Mean Given in Log-Transformed Acres", x = "Longitude", y = "Latitude", fill = "Log-Scaled Mean of Fire Acreage", caption = "The largest average fire sizes tend to occur in the Western United States, with very few large fires occuring in the Eastern United States.") + theme(axis.text.y = element_text(size = 9), plot.caption = element_text(size = 6, hjust = 0.5)) + scale_fill_distiller(palette = "YlOrRd", direction = 1)
+```
+
+```{r Frequency Across States, echo = FALSE}
+freq_states <- full_panel %>% group_by(state) %>% summarize(count = n()) %>% arrange(desc(count)) %>% head()
+knitr::kable(freq_states, format = "pipe", caption = "Table 4: Frequency of Notable Wildfires Grouped by State, Given in Descending Order")
+```
+
+**Figure 1 identifies states with the largest average fire sizes from 1992 to 2015[^17]. These regions are primarily concentrated in the West, with Oregon, Nevada, Idaho, California, and Texas having regions with the largest average fires. The exceptions to this are Alaska (coordinates in the upper left corner), and Florida.** Transparent areas are coordinates with no recorded notable fires during the period of record. The Midwest and Eastern United States experience different weather patterns (particularly more rain), higher humidity, and have more human-caused fires, which, when occurring during low-moderate fire conditions, can typically be contained before they reach a notable size[^18]. 
+
+**It is worth noting that the averages in this graph are calculated as the mean, with all zero entries still included. This indicates that the average calculations are influenced by two factors: which states have the largest wildfires during the recorded period, and which states have the most notable wildfires during the recorded period, cancelling out the non-fire entries. Based on Table 4 above, it is likely that for the majority of states with the highest average sizes, these high calculations come from both frequency and size; California has nearly half the wildfires of Arkansas, yet still has a considerably largest average size, presumably because the average fires in California are larger.** Similarly, Arizona has fewer fires than Montana, but a higher average fire size, suggesting that acres burned is larger on average in the West. This logic holds for all the highest states except for Alaska, where the average fire size is large because of the extreme wildfire in 2004, inflating the average fire size even with many recorded years of no wildfires.
+
+**Location is an important indicator of expected wildfire size, as in general, we see fires grow moving East to West, and based on the observed relationship between frequency and size, likely suggests that more fires occur in this region, too.** Historically, there have been more larger fires in the West[^19]. Fires tend to be concentrated in smaller, sub-regions of these Western states. Long histories of droughts, hot summers, and Santa Ana winds commonly sighted as reasons for frequent fires in the West.
+
+```{r Trends Over Time, echo=FALSE, fig.height=6, fig.align = 'center', fig.width=16, message=FALSE}
+regions <- data.frame(STATE = state.abb, region = state.region)
+
+by_region <- full_panel %>% left_join(regions, by = c("state" = "STATE"))
+
+west <- by_region %>% filter(region == "West")
+south <- by_region %>% filter(region == "South")
+northeast <- by_region %>% filter(region == "Northeast")
+northcentral <- by_region %>% filter(region == "North Central")
+
+y_next_year_west <- west %>% group_by(state, year) %>% summarize(y_prob = mean(y_next, na.rm = TRUE))
+y_next_year_south <- south %>% group_by(state, year) %>% summarize(y_prob = mean(y_next, na.rm = TRUE))
+y_next_year_northeast <- northeast %>% group_by(state, year) %>% summarize(y_prob = mean(y_next, na.rm = TRUE))
+y_next_year_northcentral <- northcentral %>% group_by(state, year) %>% summarize(y_prob = mean(y_next, na.rm = TRUE))
+
+
+west_plot <- ggplot(y_next_year_west, aes(x = year, y = state, fill = y_prob)) + geom_tile(color = NA) + scale_fill_viridis_c(option = "inferno", aesthetics = "fill") + labs(title = "Figure 2: West -  Heat Map of Fire Next Month Probability by State Across Years", subtitle = "Fire Next Month: Indicator Variable of if a Notable Fire Occurs During the Following Month", x = "Fire Year (1992-2015)", y = "U.S. State", fill = "Fire Next Month Probability")
+
+south_plot <- ggplot(y_next_year_south, aes(x = year, y = state, fill = y_prob)) + geom_tile(color = NA) + scale_fill_viridis_c(option = "inferno", aesthetics = "fill") + labs(title = "Figure 4: South - Heat Map of Fire Next Month Probability by State Across Years", subtitle = "Fire Next Month: Indicator Variable of if a Notable Fire Occurs During the Following Month", x = "Fire Year (1992-2015)", y = "U.S. State", fill = "Fire Next Month Probability")
+
+northeast_plot <- ggplot(y_next_year_northeast, aes(x = year, y = state, fill = y_prob)) + geom_tile(color = NA) + scale_fill_viridis_c(option = "inferno", aesthetics = "fill") + labs(title = "Figure 5: Northeast - Heat Map of Fire Next Month Probability by State Across Years", subtitle = "Fire Next Month: Indicator Variable of if a Notable Fire Occurs During the Following Month", x = "Fire Year (1992-2015)", y = "U.S. State", fill = "Fire Next Month Probability")
+
+northcentral_plot <- ggplot(y_next_year_northcentral, aes(x = year, y = state, fill = y_prob)) + geom_tile(color = NA) + scale_fill_viridis_c(option = "inferno", aesthetics = "fill") + labs(title = "Figure 3: Northcentral - Heat Map of Fire Next Month Probability by State Across Years", subtitle = "Fire Next Month: Indicator Variable of if a Notable Fire Occurs During the Following Month", x = "Fire Year (1992-2015)", y = "U.S. State", fill = "Fire Next Month Probability")
+
+west_plot + northcentral_plot + south_plot + northeast_plot
+```
+
+**A way of looking for patterns across states is by grouping states by region (West, South, Northwest, and Northcentral). Figure 1 shows an increase in average fire size from South to West, but with average fire size being affected both by number of non-zero fires and area burned, it begs the question, is the West more likely to have a notable fire?** Figures 2, 3, 4, and 5 show how the probability of having a notable fire next month changes across years and across states. **The heat map[^20][^21][^22] is divided into four panels to help further evaluate regional patterns observed in Figure 1. States in the West and the South have a higher probability of having a notable fire in the following month across all recorded years. Probability of having a notable fire each year does not appear to increase across years, countering, at least in the given data, the idea that notable fire activity has steadily increased with the effects of global warming. However, it is common to see clusters of years where extreme weather conditions caused an influx of notable fires.**
+
+**Figure 2:** As expected, the probability of a notable fire during each year stays relatively high across all years and across all states. **This supports our claim that the West has both more and larger notable fires than other areas of the country. Probability of a notable fire from 1992-2015 stays especially high for Idaho, Hawaii, and Arizona, which have some of the highest probabilities across all states. In the West, some of the highest probabilities across states were observed from 2005 to 2007.** During this period, Western (and Southern) states were facing severe to extreme droughts, causing late-summer fires starting in prairie (Montana, Idaho) and spreading further westward to California[^23]. **Large-scaled fire activity across a span of years can be attributed to long-term weather patterns and vegetation-similarity that allows fires to jump across states.**
+
+**Figure 3:** Notable fire activity in the Northcentral region of the United States is lower across the board than in the West and South, but higher than the Northwest. **In the Northcentral region, fire activity is more sporadic, with some states randomly having higher probability years, though not states identified as having larger average fire sizes, and typically not during years previously seen to have high fire activity.** The exception to this is Indiana, which saw high notable fire probability during 2007, which, as previously identified, was a drought year across most areas of the country, which typically results in reduced humidity, which is important in the Midwest, as tends to see summer thunderstorms with volatile lightning.
+
+**Figure 4:** Based on the graph, **the South has the most states across different years with particularly high probability of having a notable fire occur. It also has the largest range of probability, with Maryland having an up to 12.5% chance of having a notable fire in 2011, the highest probability of any state across any year.** In 2011, Maryland experienced 7 Class E and 2 Class F fires, meaning 9 fires between 300 and 4,999 acres, with a particularly high portion of fires started by lightning and fueled by dry grasses[^24]. **Kentucky, Florida, Oklahoma, and West Virginia have particularly high notable fire probability across all years. 1999-2001, 2005-2007, and 2011 are years with especially high notable fire probability, which, aside from 2005-2007, appears to be mainly relegated to the South. Matching our findings to those in Figure 1, despite these high probabilities of notable fires, most of these notable fires likely have a smaller average burn area than those in the West, suggesting that a region can have a large amount of fires, but not have the vegetation, fuel, and consistent weather conditions that cause particularly large fires.**
+
+**Figure 5:** The Northeast has the lowest probability of notable wildfires of all regions in the United States. **Most of the states in the Northeast have only a few years with notable wildfires during the measured period. In Figure 1, I noted that few areas in the Northeast have any recorded notable wildfires, and areas that did tended to have some of the smallest fires on average. With only a small area of each state impacted by notable wildfires, it suggests that during the fairly-rare years with probability of multiple wildfires occurring, they tend to burn the same areas repeatedly.** In this region, New Hampshire has the highest probability of having a notable wildfire, with one notable fire occurring in 2006, which was been previously noted as a high wildfire year.
+
+```{r Seasonality, message=FALSE, echo = FALSE, fig.align = 'center', fig.height=5, fig.width=8}
+y_next_rate <- full_panel %>% group_by(month, fire_this_month) %>% summarize(mean(y_next))
+
+ggplot(y_next_rate, aes(as.factor(month))) + geom_bar(aes(y = `mean(y_next)`, fill = as.factor(fire_this_month)), stat = "identity") + labs(title = "Figure 6: Histogram of Probability of a Notable Fire Occuring Next Month", subtitle = "Segmented by Current Month", caption = "Probabilities are divided on whether or not a fire occured during the current month.", x = "Month", y = "Probability of a Fire Next Month", fill = "Indicator: Fire this Month \n 0 - no notable fires \n 1 - at least one notable fire") + scale_fill_manual(values = c("orange", "red3")) + theme(plot.caption = element_text(hjust = 0.5))
+```
+
+To further explore the average probability of a notable fire occurring, Figure 6 shows the probability of a fire occurring in the next month, divided by current month. This probability is sub-divided by the indicator variable `fire_this_month`, so we can see the probability of a notable fire occurring next month changes based on whether or not a notable fire has occurred the current month[^25]. 
+
+**A fire occurring predicts the presence of future fires. If a notable fire occurs during the current month, it increases the probability of a notable fire during the following month.** This is supported by my previous research of weather patterns. If notable fires are most likely to happen during years with extreme drought, or intense weather events (like persistent thunderstorms), those are generally consistent throughout a significant portion of the year. **As we have seen, summer droughts can cause an increase of notable wildfires in California. Drought will usually continue until winter, so drought-fueled wildfires at the start of summer will suggest more notable wildfires as the summer continues. If there is not a notable wildfire during the current month, the probability of a notable wildfire next month is fairly low, especially during the winter. The probability of a notable wildfire not preceded by another notable wildfire is highest during the summer, when the conditions are ideal for fires regardless.**
+
+Figure 6 suggests that there are two well-defined fire seasons. **The probability that a notable fire will occur next month is highest from January to March, which means most notable fires occur from February to April. Probability of a notable fire next month is also high from May to July, which means that another sizable chunk of notable fires occurs from June to August. The probability of a notable fire occurring is significantly larger if a notable fire occurs in the month prior, but these months also have the highest probability of a notable fire occurring without a fire the month before.** September and November have the lowest probability of a notable fire occurring next month, meaning that October and December have the lowest probabilities of having a notable fire. Wildfire season changes depending on the region of the country, and has continued to change over the years. In the West, wildfire season is typically from June to October, although has begun lasting longer into the winter as dry seasons last longer. In the South, wildfire season has started moving forward, beginning in late winter before green vegetation comes in[^26]. **The two separate peaks of notable wildfire probabilities is likely because two areas of the country (West and South) can have different wildfire seasons because of their different weather patterns and ecosystems. It does not necessarily mean that high-fire states are experiencing wildfires throughout winter and summer.**
+
+```{r High Fire Activity Months, message = FALSE, echo = FALSE, fig.width = 8, fig.height = 5, fig.align = 'center'}
+months_fire_activity_count <- full_panel %>% group_by(month, fire_this_month) %>% summarize(mean(fire_count)) %>% filter(fire_this_month == 1)
+
+months_fire_activity_size <- full_panel %>% group_by(month, fire_this_month) %>% summarize(mean(ave_fire_size)) %>% filter(fire_this_month == 1)
+
+count_plot <- ggplot(months_fire_activity_count, aes(x = month)) + geom_line(aes(y = `mean(fire_count)`), color = "red3") + labs(title = "Figure 7: Time Series Plot of Average Fire Count by Month", subtitle = "Non-Fire Observations Removed", x = "Month", y = "Average Number of Notable Fires per Month") + theme(plot.title = element_text(size = 9), plot.subtitle = element_text(size = 8)) + scale_x_continuous(breaks = 1:12)
+
+size_plot <- ggplot(months_fire_activity_size, aes(x = month)) + geom_line(aes(y = `mean(ave_fire_size)`), color = "orange2") + labs(title = "Figure 8: Time Series Plot of Average Fire Size by Month", subtitle = "Non-Fire Observations Removed", x = "Month", y = "Average Size (in Acres) of Notable Fires") + theme(plot.title = element_text(size = 9), plot.subtitle = element_text(size = 8)) + scale_x_continuous(breaks = 1:12)
+
+count_plot + size_plot
+```
+
+Figure 7 and 8 continue to explore seasonal differences in notable fire behavior. Above, we recognized that months seem to be a stronger predictor of fire activity than years. High fire years tend to be more sporadic, and different across regions, whereas high-fire seasons, while likely different across regions, appear to be fairly distinct compared to low-fire seasons. **Figures 7 and 8 are time-series plots[^27][^28] showing how the average count and average size of notable fires varies across months, focusing on only months with observed fires.** Excluding months with no notable fires observed allows us to avoid losing the behavior of notable fires within the large amount of observations where no notable fires occurred.
+
+**September and October have the fewest notable fires recorded, which is supported by Figure 6, which showed that August and September had some of the lowest probabilities of having a notable fire during the following month. However, there is a sharp increase in notable fires in November, which as mentioned above, can be a high-fire season in the South, where states are more likely to have dry winters with high fire fuel.** There are multiple recorded instances of West Virginia, Oklahoma, and Texas having multiple wildfires during different Novembers across the years.
+
+**Fire count may seem unexpectedly low during the summer months, but as noted previously, summer wildfires are more common in the West, where wildfires are on average larger, but not necessarily more frequent. In Figure 1, we saw that the California coast has some of the largest wildfires on average, but the probability of experiencing a notable wildfire is actually lower than some areas of the South. Thus, it makes sense fire count could be lower during the summer, but average fire size is highest June through August.** Average size of notable fires increases steadily from January until June, as temperatures begin to rise and vegetation begins to dry out from a lack of rain. The two different peaks across Figure 7 and Figure 8 can be explained by the two biggest wildfire hot spots, the West and South, having very different weather patterns (extreme heat and winds v.s. humidity and lightning) and vegetation. Additionally, it is worth noting that mean is a measure of average influenced by outliers, and while it makes sense that June would have the largest wildfires on average, this is also when the largest fire in our data set, the June 2004 Alaska wildfire occurred, which could be influencing our findings.
+
+### Section 3: Modeling
+
+```{r Adding Seasonality, include = FALSE}
+seasons <- c()
+  for (i in full_panel$month) 
+{if (i == 1 | i == 2 | i == 12){season = 1}
+else if(i == 3 | i == 4 | i == 5){season = 2}
+else if(i == 6 | i == 7 | i == 8){season = 3}
+else{season = 4}
+    seasons <- c(seasons, season)}
+
+seasons_df <- data.frame(full_panel$lat, full_panel$long, full_panel$ym, seasons)
+```
+
+```{r Altering the Data Frame, include = FALSE}
+full_panel <- full_panel %>% left_join(seasons_df, by = c("lat" = "full_panel.lat", "long" = "full_panel.long", "ym" = "full_panel.ym"))
+
+full_panel <- full_panel %>% left_join(regions, by = c("state" = "STATE"))
+```
+
+##### Modifying the Data Set Based on Exploratory Data Analysis Findings
+
+**After completing my Exploratory Data Analysis, I identified the strong impact of seasonality on predicting notable fires. Certain seasons have significantly higher probabilities of having notable fires, and are related to more and larger noteworthy fires. To address this, I have decided to add a variable noting seasons of each observation.**
+
+`seasons` - **Designed to further group observations based on trends in seasonality**, adapting to a noteworthy pattern in the data that could improve the accuracy of the final classification model. Seasons are classified numerically to prepare for data analysis, where 1 = Winter (December, January, and February), 2 = Spring (March, April, May), 3 = Summer (June, July, August), and 4 = Fall (September, October, November). We previously observed that probability of a notable fire next month is highest from January to March and June to August, and that seasonality has a different effect on different regions of the country. 
+
+**Additionally, the patterns in seasonality, identified through Figures 1 through 5, suggests that region could be an important factor in predicting whether or not a notable fire will happen. Regions tend to have similar patterns across all states in a given region, and based on external research, most states in the same region tend to have similar weather and vegetation, both of which are important in influencing whether a fire can catch and spread. I have chosen to add region to the full data set prior to modeling to account for its influence.**
+
+`region` - **Adapting to findings in the exploratory data analysis for the strong relationship between region of the country and probability of a notable fire occurring**, since states in the same region tend to have similar fire behavior. This allows us to generalize areas of the country with similar weather and vegetation without importing any additional data on the individual weather patterns and ecosystem for each state. This variable takes NA for states outside mainland United States (Alaska, Hawaii, and Puerto Rico).
+
+##### Creating Classification Models
+
+```{r Baseline Model, echo=FALSE, message=FALSE}
+baseline_model <- full_panel %>% mutate(y_next = factor(y_next, levels = c(0,1))) %>% select(y_next, lat, long, month_cos, month_sin, year, fire_count, lagged_fire_count, roll_sum_year, roll_sum_quarter, roll_mean_year, roll_mean_quarter)
+
+new_glm_model <- full_panel %>% mutate(y_next = factor(y_next, levels = c(0,1))) %>% select(y_next, lat, long, month_cos, month_sin, year, fire_count, lagged_fire_count, roll_sum_year, roll_mean_year, ave_fire_size, months_since_last_fire, seasons, region)
+
+rf_model <- full_panel %>% mutate(y_next = factor(y_next, levels = c(0,1))) %>% select(y_next, lat, long, month_cos, month_sin, year, fire_count, lagged_fire_count, roll_sum_year, roll_mean_year, ave_fire_size, months_since_last_fire, seasons, region)
+
+xgboost_model <- full_panel %>% mutate(y_next = factor(y_next, levels = c(0,1))) %>% select(y_next, lat, long, month_cos, month_sin, year, fire_count, lagged_fire_count, roll_sum_year, roll_mean_year, ave_fire_size, months_since_last_fire, seasons)
+
+models_table <- tibble("Model Type" = c("Baseline Logistic Regression", "New Logistic Regression", "Random Forest", "XGBoost"), "Target" = c("y_next", "y_next", "y_next", "y_next"), "Features" = c("lat, long, month_cos, month_sin, year, fire_count, lagged_fire_count, roll_sum_year, roll_sum_quarter, roll_mean_year, roll_mean_quarter", "y_next, lat, long, month_cos, month_sin, year, fire_count, lagged_fire_count, roll_sum_year, roll_mean_year, ave_fire_size, months_since_last_fire, seasons, region, seasons:region", "lat, long, month_cos, month_sin, year, fire_count, lagged_fire_count, roll_sum_year, roll_mean_year, ave_fire_size, months_since_last_fire, seasons, region", "lat, long, month_cos, month_sin, year, fire_count, lagged_fire_count, roll_sum_year, roll_mean_year, ave_fire_size, months_since_last_fire, seasons"))
+
+knitr::kable(models_table, format = "pipe", caption = "Table 5: Comparison of Model Features")
+```
+
+**The baseline model is a standard logistic regression model, designed to be simple, interpretable, and serve as a benchmark for the two other models. If the other two models are successful, they should outperform the AUC (our metric for model accuracy).** With this model, our goal is to correctly determine if, at a certain location during a certain month, there will be a notable fire. The baseline models are efficient to implement, and easy to change the variables involved. **The baseline model includes only a selection of the variables in the full data set, omitting my original variables, `ave_fire_size`, `years_since_last_fire`, `seasons`, `region`. After running this model, we will establish a baseline level of accuracy for predicting notable fires, and will be able to determine if the following models, using different variables and methods, will be stronger candidates for categorization. This model charts an S-shaped non-linear relationship between the indicator variable, `y_next`, and all the quantitative predictive variables included.** `y_next` is my chosen response variable because it indicates whether or not a notable fire happens during the next month, so if we can correctly predict ahead of time when `y_next` will equal 1, we know when and where a large fire is likely to happen, so we can react to fire conditions and stop significant fires before they can start and grow. The best thing about this model is also what limits it; it is easy to implement, but has a simpler process for analyzing and categorizing data, unlike some other models, which may be able to capture more complex patterns and drop unnecessary variables automatically.
+
+**The new logistic regression model is meant to be a more complex version of the baseline model, incorporating more variables that  may help uncover patterns in the data that are useful for prediction, while still being easy to implement and analyze.** In this model, I will be able to see if the original variables I created, `ave_fire_size`, `years_since_last_fire`, `seasons`, and `region` are influential predictors in determining whether or not a notable fire will take place. **This model will include all variables in the full data set, which provides the model with a lot of information, but risks over fitting, reducing our ability to use the model for new predictions. However, comparing two logistic regression models shows if the new variables alone are enough to improve predictive accuracy of the model. This model also contains an interaction term between seasons and regions, because we previously identified that seasonality of wildfires is different across the different regions of the United States.** Adding new variables may not necessarily improve the model, but can be easily compared to the baseline model, because everything stays the same except for the additional variables.
+
+**The Random Forest model is a strong candidate for the given data set because there are many different variables that could serve as potential decision nodes for the decision trees. Based on the exploratory data analysis, there appears to be a relationship between months, location, and notable fire probability, which could make for distinct decision trees in which certain locations and times of year are compelling evidence for classification.** For my random forest model, I will fit all 15 variables. **Unlike the logistic regression models, Random Forest automatically drops all unnecessary predictors, preventing over fitting[^29]. This makes it a worthwhile alternative to the baseline and new logistic models, where we are concerned about over fitting, and when we want to use as many helpful activity-over-time variables as useful to capture trends.** However, something we sacrifice with this model is interpretability and ease of use. If prediction accuracy is in fact greater, it is worth the implementation time and effort, but may not be more insightful on important predictors than other alternatives. 
+
+**I have chosen to develop a XGBoost model because it is adaptive, and with my large data set with many different predictors, it will have increased options to consistently add to and improve the model.** Unlike other model options, it develops based on its mistakes, with an iterative method that could result in performance changes from the random forest's reduction model[^30][^31]. I am running the XGBoost model with all variables except for `ave_fire_size`, `seasons`, `months_since_notable_fire`, and `region`. I have elected to reduce the number of variables to improve the speed of the model, and for ease of interpretation. Since `region` is a variable with factor levels, it had to be removed from the XGBoost model because it was incompatible. **Similar to the Random Forest model, the XGBoost model is important and relevant for this data set because it automatically drops unnecessary predictors while creating decision trees, which helps with over fitting. During exploratory data, I noted that there is not a clear pattern in wildfire activity across years; a model too specific to the learning years may be unable to adapt to the fact that years can be very different from each other.**
+
+### Section 4: Modeling Fitting and Time Awareness-Validation
+
+```{r Model Fitting, echo = FALSE, warning = FALSE}
+years_sorted <- sort(unique(full_panel$year))
+min_train_years <- 3
+set.seed(1)
+
+feat_formula <- factor(y_next) ~ lat + long + month_cos + month_sin + year + fire_count + lagged_fire_count + roll_sum_year + roll_mean_year + roll_sum_quarter + roll_mean_quarter
+
+new_feat_formula <- factor(y_next) ~ lat + long + month_cos + month_sin + year + fire_count + lagged_fire_count + roll_sum_year + roll_mean_year + roll_sum_quarter + roll_mean_quarter + ave_fire_size + months_since_last_fire + seasons + unlist(region) + region:seasons
+
+# feat_formula contains only long-term tracking to capture fire history without overfitting
+
+fold_results <- tibble(train_end_year = years_sorted[(min_train_years):(length(years_sorted) - 2)], valid_year = years_sorted[(min_train_years + 1):(length(years_sorted) - 1)]) %>% drop_na() %>%
+  
+  mutate(
+  auc_glm = map2_dbl(train_end_year, valid_year, function(tr_end, va_year){
+  train_glm <- full_panel %>% filter(year <= tr_end) 
+  valid_glm <- full_panel %>% filter(year == va_year)
+  
+  glm_fit <- glm(feat_formula, data = train_glm, family = binomial)
+  
+  glm_p_hat = predict(glm_fit, newdata = valid_glm, type = "response")
+  
+  roc_glm <- roc(response = valid_glm$y_next, predictor = glm_p_hat, quiet = TRUE)
+  auc_glm <- as.numeric(auc(roc_glm))}),
+  
+  auc_new_glm = map2_dbl(train_end_year, valid_year, function(tr_end, va_year){
+  train_new_glm <- full_panel %>% filter(year <= tr_end) 
+  valid_new_glm <- full_panel %>% filter(year == va_year)
+  
+  new_glm_fit <- glm(new_feat_formula, data = train_new_glm, family = binomial)
+  
+  new_glm_p_hat = predict(new_glm_fit, newdata = valid_new_glm, type = "response")
+  
+  new_roc_glm <- roc(response = valid_new_glm$y_next, predictor = new_glm_p_hat, quiet = TRUE)
+  new_auc_glm <- as.numeric(auc(new_roc_glm))}),
+
+  auc_rf = map2_dbl(train_end_year, valid_year, function(tr_end, va_year){
+  train_rf <- full_panel %>% drop_na() %>% filter(year <= tr_end)
+  valid_rf <- full_panel %>% drop_na() %>% filter(year == va_year)
+  
+  rf_formula <- factor(y_next) ~ lat + long + month_cos + month_sin + year + fire_count + lagged_fire_count + roll_sum_year + roll_mean_year + months_since_last_fire + roll_sum_quarter + roll_mean_quarter + seasons + region
+
+  rf_fit <- randomForest(rf_formula, data = train_rf, ntree = 300, mtry = 3, importance = TRUE)
+
+  rf_p_hat = predict(rf_fit, newdata = valid_rf, type = "prob")[, "1"]
+  
+  roc_rf <- roc(response = valid_rf$y_next, predictor = rf_p_hat, quiet = TRUE)
+  auc_rf <- as.numeric(auc(roc_rf))}),
+
+  auc_boost = map2_dbl(train_end_year, valid_year, function(tr_end, va_year){
+  train_boost <- full_panel %>% drop_na() %>% filter(year <= tr_end) %>% select(lat, long, month_cos, month_sin, year, fire_count, lagged_fire_count, roll_sum_quarter, roll_sum_year, roll_mean_quarter, roll_mean_year, y_next)
+  valid_boost <- full_panel %>% drop_na() %>% filter(year == va_year) %>% select(lat, long, month_cos, month_sin, year, fire_count, lagged_fire_count, roll_sum_quarter, roll_sum_year, roll_mean_quarter, roll_mean_year, y_next)
+  train_label <- train_boost$y_next %>% as.numeric()
+  valid_label <- valid_boost$y_next %>% as.numeric()
+  train_boost = train_boost %>% select(-y_next)
+  valid_boost = valid_boost %>% select(-y_next)
+  
+  params <- list(eval_metric = "auc",
+                 objective = "binary:logistic")
+  
+  boost_fit <- xgboost(data = as.matrix(train_boost),
+                       label = train_label,
+                       params = params,
+                       nrounds = 50,
+                       verbose = 0)
+  
+  boost_p_hat <- predict(boost_fit, newdata = as.matrix(valid_boost))
+    
+  roc_boost <- roc(response = valid_label, predictor = boost_p_hat, quiet = TRUE)
+  auc_boost <- as.numeric(auc(roc_boost))}))
+
+knitr::kable(fold_results, caption = "Table 6: Comparison of AUC Over Time Across Models")
+```
+
+The above table shows the predictive accuracy of each of the four models across twenty years. **A key finding from testing four different models is that predictive accuracy fluctuates across years between models, suggesting that different models may be better-suited for different years. Notably, the models do not lose or gain strength over time, they simply fluctuate, seemingly in a random pattern, across years.**
+
+The baseline model[^32] has an average AUC of approximately 0.6860, which is better than random chance, but not ideal. In a perfect world, the model has an AUC of nearly 1, meaning that it is about perfectly accurate at predicting whether or not there will be a notable fire in a certain location during a specific month. **Inaccuracy risks wasting finite resources preparing for fires that never happen, which could ultimately mean that other areas, where notable fires are going to happen, do not have the proper support.** Overall, this is a solid baseline, performing classification marginally better than average, with room for improvement from other models. 
+
+The new logistic regression model[^33], fitted with all predictor variables, has an average AUC of approximately 0.7244, improving upon the baseline model. **The improvement between the baseline model and the full logistic regression model suggests that `ave_fire_size`, `months_since_last_fire`, `seasons`, and `region` are useful predictive variables and have a statistically relationship with probability of a significant fire, one that can be generalized and support prediction. Further research could include experimenting with more combinations of predictors to see if there is any set of predictors that could push AUC above 0.7244, but for now, we know that adding more information to the baseline model did not cause the over fitting we risked. Additionally, recognizing that seasonality and regions were related through exploratory data analysis was key in improving upon the baseline model, as it helped increase the predictive power of the model.**
+
+The AUC for the Random Forest model[^34] is approximately 0.7091, the lowest of all the tested models. **Ultimately, this model is able to recognize when there is likely not to be a notable wildfire, but can only correctly predict when there will be a notable wildfire marginally better than the baseline model. Since most of the observations are of non-fires, it may be overestimating the low probability of notable wildfires as a predictor for future notable wildfires. However, in some years, the Random Forest model outperforms the other options, meaning it may be useful in some specific cases.** A part of the random forest algorithm is not appropriate for this data set, which is why we fit multiple models; it is often hard to predict which ones will result in classification improvement. This model could potentially be improved through the use of interaction terms, but even an improved random forest model may not be able to outperform the other models.
+
+**The XGBoost model[^35] outperforms all other tested models, with an AUC of 0.7310. This is not altogether surprising, seeing as this is the most complicated model, but interestingly, this model excludes the created variables `ave_fire_size`, `months_since_last_fire`, `seasons`, and `region`.** Previously, adding these variables to the new logistic regression model improved prediction compared to the baseline model. **However, upon testing the XGBoost model with all variables and with only the basic predictors, AUC was higher with the aforementioned variables removed. Strength of individual variables may not be consistent across models, but in this case we find that a reduced XGBoost model has the greatest predictive power and appears to identify patterns across the lag, sliding sum, and sliding mean predictors that the other models were unable to find.**
+
+```{r Comparing Models, echo=FALSE, message=FALSE}
+fold_long <- fold_results %>%
+  pivot_longer(
+    cols = c(auc_glm, auc_new_glm, auc_rf, auc_boost),
+    names_to = "model",
+    values_to = "auc"
+  )
+
+ggplot(fold_long, aes(x = valid_year)) + geom_line(aes(y = auc, color = model)) + labs(title = "Figure 9: Time-Awareness Cross-Validation Diagnostic Plot: AUC by Validation Year", x = "Validation Year", y = "AUC", color = "Model")
+
+improvement_table <- tibble("Model Type" = c("Baseline Logistic Regression", "New Logistic Regression", "Random Forest", "XGBoost"), "Average AUC" = c(mean(fold_results$auc_glm), mean(fold_results$auc_new_glm), mean(fold_results$auc_rf), mean(fold_results$auc_boost)), "Improvement from Baseline in Percent" = c("Null", ((mean(fold_results$auc_new_glm)-mean(fold_results$auc_glm))/mean(fold_results$auc_glm)*100), ((mean(fold_results$auc_rf)-mean(fold_results$auc_glm))/mean(fold_results$auc_glm)*100), ((mean(fold_results$auc_boost)-mean(fold_results$auc_glm))/mean(fold_results$auc_glm)*100)))
+```
+
+```{r, echo = FALSE}
+knitr::kable(improvement_table, format = "pipe", caption = "Table 7: Analysis of Model Performance")
+```
+
+Figure 9[^35] illustrates the previously-noted inconsistency across years. **Validating on years may not be the appropriate way to capture the highest AUC for the given data set, but it still creates a usable model that will be able to efficiently predict whether or not a notable fire will occur during the following month mostly accurately. Generally, the models tend to flutacte in AUC in the same direction, suggesting that the changes in predictive strength may have more to do with the data or time-awareness metric than the model type.** 
+
+All four models tend to work better on some years than other years. **Interestingly, all models experience a spike in accuracy during high-fire years.** Previously, I noted that 2001 and 2005-2007 were years with higher fire activity across all areas of the country, due to widespread intense weather patterns and drought. AUC is highest for all four models around 2001 and 2007. **This suggests that at least one variable included in all four models (the basic quantitative, lag, slide sum, and slide means) may have a strong relationship with probability of a notable fire, with a numeric value or pattern indicating clearly across all four models a spike in notable wildfires during those particularly years.** After these spikes in AUC, AUC tends to fall for all models, which suggests that the models may be failing to recognize how quickly fire activity can fluctuate across years, as fire activity in one year doesn't indicate a following year of high fires.
+
+Despite fluctuating, and at times sinking the lowest, the XGBoost model appears to be on the rise during the latest years in the data set. XGBoost models begin simple, and continue to adapt as they run, creating more complex, more accurate models. **With more information (e.g., more years of history), it may continue to improve and increase in accuracy, supported by the final upswing in accuracy in 2014, even as the other models continue to fall. I predict that, if provided the last ten years of wildfires, the XGBoost model would continue to adapt, improving its AUC to become even more useful for prediction.**
+
+Overall, we were able to create stronger predictive models, improving upon the baseline model with the expanded logistic regression model, Random Forest model, and the XGBoost model. **Although ideally AUC would be higher for all models, improving upon the baseline model in multiple models is a success and shows that modeling can be an art, and modeling something as complex as wildfires over many different locations and times may be best done successfully through multiple different methods, and determining the typical classification across models.** If implemented cautiously, these models could trained on more recent wildfire data and utilized by firefighters and environmental sciences to predict wildfire activity before they put land, animals, structures, and people at risk. 
+
+### Section 5: Summary
+
+Wildfires will continue to be a dangerous phenomena, but with a complex array of time, geographical, and average behavior measures, we can develop a strong classification model with real-world applications for environmental science and firefighting. Even natural disasters, which may on the surface seem random, are typically data-backed, even if in a pattern that isn't always obvious to the eye. Throughout this report, I have chosen to highlight key events recorded in the data set, explaining the scope and scale of those fires. As shown, wildfires cannot be attributed to only one thing; wildfires can look very different across states, and the largest wildfires are usually impacted by a multitude of short-term and long-term temporal and environmental factors in a region.
+
+**Working with data of wildfires 100 acres or larger, I developed multiple ways of tracking location (including latitude, longitude, state, and region), past fire activity in the region (through lag variables and time between fires), typical behavior of fires in the region (using average size calculations, and average size over sliding windows), and noted future behavior through a leading indicator variable.** Wildfire risk is generally attributed to multiple reasons, including but not limited to, seasonality, location, weather patterns, and recent fire activity around the region, so developing multiple variables for tracking behavior was important in capturing the wide variety of variables that impact the likelihood of a fire occurring. 
+
+Through exploratory data analysis, I found a selection of key findings, which informed my model fitting:
+
+**Average wildfire size varies across the U.S., with the smallest average notable wildfires happening on the East Coast. Average wildfire size grows from East to West, with the largest average wildfires happening in Alaska, the California coast, Nevada, Arizona, and Oregon.** As expected, location has a strong impact on wildfire intensity, primarily because of dry heat and high winds in many areas of the Western United States. **The geographical differences in wildfire size highlight the need for a classification model; reallocating resources used in the East Coast to the West during high-fire months could help reduce the average size of wildfires.** 
+
+**Regional differences have a strong effect on the probability of a notable fire occurring. In general, states in the South have the highest probability of a notable fire occurring, which means that more notable fires happen in the South, even if larger notable fires happen in the West.** Regions of the United States tend to have similar weather patterns and vegetation, so it is a natural grouping that highlights how creating clusters can help identify similarities across observations. 
+
+**A notable fire occurring increases the probability of another notable fire occurring in the following month.** This suggests that fires in and around high-fire regions should serve as evidence for more fires. Just because an area has already burned does not mean it will not burn again. **Additionally, notable fire probability peaks in two places, through January to March, and through June to August. Research shows that there are regional differences in seasonality, and that there is not one fire season across the entire country.**
+
+**The months with the most notable wildfires are typically not the same months with the largest notable wildfires. There are typically more notable wildfires during the winter, aligning with our findings that more notable wildfires happen in the South, and that the South tends to get more notable wildfires on average. Notable wildfires are largest during June, which matches our finding that notable wildfires in the West are the largest, and tend to happen during the summer months.**
+
+After reconstructing the final data set to account for the impact of seasonality and region identified through my explanatory data analysis, I fit two different logistic regression models, a Random Forest model, and a XGBoost model. Each model was selected to best account for different notable features of the wildfire data. **The XGBoost model has the highest AUC, improving upon the simplified baseline model by approximately 6.5%. Model performance for all four models fluctuated across years, trending upwards and downwards during the same years, typically years that were already identified as historically high-fire years. Since the data set only contains twenty years of data, there are only a few years with spikes in notable wildfires. With an expanded historical data set, with more spikes in fire activity to learn from, the XGBoost model may be able to better adapt and pinpoint years with spikes in fire activity before they occur.** However, at its current performance rate, it serves as effective model to begin predicting notable wildfire occurrence, and could be improved by feeding it more historical and regional environmental data, both of which are shown to have a relationship with significant wildfire probability. **After testing the expanded logistic regression model with an interaction term, there was significant improvement, and it may be fruitful to identify which variables have the strongest interactions with each other and test those in the different models.**
+
+Using predictive modeling cannot stop wildfires altogether; there will always be some percent of notable wildfire probability that comes down to chance. However, it can play an important role in preparation for both firefighters and civilians. Knowing that we are in a period of increased fire probability means that response agencies can begin gathering resources, preparing a base, and using land management techniques to reduce dry brush and fuel for wildfires. Civilians can begin to prepare food, water, pets, and valuables in case of evacuation. With a predictive model used cautiously, we can reduce the number of people being woken up in the middle of the night with only minutes to evacuate. Reducing surprise would have a huge impact on the amount of land, buildings, and people lost in large wildfires every year.
+
+### Acknowledgements
+
+Throughout this report, I have consulted various resources from STA 141A and the Internet to help debug and improve sections of code. While these references served as inspiration and support, I have edited these codes on my own to make them more accessible and relevant for the given data set and research question. See the following list of sources:
+
+[^1]: Data from Visual Capitalist \n (www.visualcapitalist.com/cp/the-median-lot-size-in-every-american-state-2022) \n
+[^2]: Concatenation code adapted from Week 9 Discussion File \n (canvas.ucdavis.edu/courses/1042130/pages/discussion-project-demo?module_item_id=2519657) \n
+[^3]: Date conversion code from Kaggle \n (www.kaggle.com/datasets/rtatman/188-million-us-wildfires/discussion/39627) \n
+[^4]: News from The Oklahoman \n (www.oklahoman.com/story/news/1994/03/24/10000-acres-burn-across-state-crews-control-northern-fires/62430594007/) \n
+[^5]: Indicator variable code adapted from Chapter 6 Prediction Examples \n (canvas.ucdavis.edu/courses/1042130/pages/lecture-chapter-6-prediction-examples?module_item_id=2562262) \n
+[^6]: All crossings code adapted from Week 9 Discussion File \n (canvas.ucdavis.edu/courses/1042130/pages/discussion-project-demo?module_item_id=2519657) \n
+[^7]: Prediction target variable code adapted from Week 9 Discussion File \n (canvas.ucdavis.edu/courses/1042130/pages/discussion-project-demo?module_item_id=2519657) \n
+[^8]: State classification function inspired from Week 9 Discussion File \n (canvas.ucdavis.edu/courses/1042130/pages/discussion-project-demo?module_item_id=2519657) \n
+[^9]: Month rescaling inspired from Week 9 Discussion File \n (canvas.ucdavis.edu/courses/1042130/pages/discussion-project-demo?module_item_id=2519657) \n
+[^10]: Report from Alaskan Interagency Coordination Center \n
+(fire.ak.blm.gov/content/aicc/Statistics%20Directory/Previous%20Years%20Data%20and%20FFR%20Handouts/Annual%20Reports%202004%20-%202014/2004.pdf) \n
+[^11]: Lagged fire count variable inspired from Week 9 Discussion File \n (canvas.ucdavis.edu/courses/1042130/pages/discussion-project-demo?module_item_id=2519657) \n
+[^12]: Sliding count variables inspired from Week 9 Discussion File \n
+(canvas.ucdavis.edu/courses/1042130/pages/discussion-project-demo?module_item_id=2519657) \n
+[^13]: Sliding count variable code adapted from R Library \n
+(slider.r-lib.org/reference/summary-slide.html) \n
+[^14]: News from The University of Kentucky \n
+(news.mgcafe.uky.edu/article/kentucky-forest-fires-heating-early#:~:text=LEXINGTON%2C%20Ky.%E2%80%94,been%20contained%20to%20small%20areas.%22) \n
+[^15]: Sliding mean variables inspired from Week 9 Discussion File \n
+(canvas.ucdavis.edu/courses/1042130/pages/discussion-project-demo?module_item_id=2519657) \n
+[^16]: Sliding mean variable code adapted from R Library \n
+(slider.r-lib.org/reference/summary-slide.html) \n
+[^17]: United States heat map code adapted from Grinnell University Stats 2 Lab \n
+(stat2labs.sites.grinnell.edu/Handouts/rtutorials/IntroMakingMaps7_25.html) \n
+[^18]: Research on Midwest wildfires from Purdue University \n
+(mrcc.purdue.edu/living_wx/wildfires) \n
+[^19]: Research on West wildfires from NASA \n
+(science.nasa.gov/earth/natural-disasters/wildfires/six-trends-to-know-about-fire-season-in-the-western-us/) \n
+[^20]: Geom title heat map code adapted from Midquarter Report Example \n
+(canvas.ucdavis.edu/courses/1042130/pages/resources-for-the-course-project?module_item_id=2562247) \n
+[^21]: Grouping states by regions inspired from Reddit \n
+(www.reddit.com/r/rstats/comments/xx5xgz/creating_new_column_that_assigns_regions_to_states/) \n
+[^22]: Patchwork graphing code adapted from R Graph Gallery \n
+(r-graph-gallery.com/package/patchwork.html) \n
+[^23]: Research on 2007 wildfires from National Centers for Environmental Information \n
+(ncei.noaa.gov/access/monitoring/monthly-report/fire/200713) \n
+[^24]: 2011 Maryland fire data from Maryland Forest Service \n
+(dnr.maryland.gov/forests/Documents/fire/2011WildfireSummaryRpt.pdf) \n
+[^25]: Bar plot code adapted from R-Statistics.Co \n
+(r-statistics.co/Top50-Ggplot2-Visualizations-MasterList-R-Code.html#6.%20Change) \n
+[^26]: Research on shifting wildfire seasons from Live Science \n
+(www.livescience.com/planet-earth/climate-change/wildfire-season-is-shifting-but-its-new-time-windows-vary-across-canada-and-the-us-drought-prone-west) \n
+[^27]: Time-series plot code adapted from R-Statistics.Co \n
+(r-statistics.co/Top50-Ggplot2-Visualizations-MasterList-R-Code.html#6.%20Change) \n
+[^28]: Patchwork graphing code adapted from R Graph Gallery \n
+(r-graph-gallery.com/package/patchwork.html) \n
+[^29]: Information on the Random Tree Model from IBM \n
+(www.ibm.com/think/topics/random-forest) \n
+[^30]: Information on the XGBoost Model from IBM \n
+(www.ibm.com/think/topics/xgboost)
+[^31]: Information on the XGBoost Model from Medium \n
+(medium.com/low-code-for-advanced-data-science/xgboost-explained-a-beginners-guide-095464ad418f) \n
+[^32]: Baseline model code adapted from Week 10 Discussion File \n
+(canvas.ucdavis.edu/courses/1042130/pages/discussion-project-demo-2?module_item_id=2519672) \n
+[^33]: New baselie model code adapted from Week 10 Discussion File baseline model \n
+(canvas.ucdavis.edu/courses/1042130/pages/discussion-project-demo-2?module_item_id=2519672) 
+[^34]: Random forest model code adapted from Chapter 6 Prediction Examples \n (canvas.ucdavis.edu/courses/1042130/pages/lecture-chapter-6-prediction-examples?module_item_id=2562262) \n
+[^35]: XGBoost model code adapted from Data Heroes YouTube Channel \n
+(www.youtube.com/watch?v=gKyUucJwD8U&t=969s) \n
+
